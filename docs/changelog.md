@@ -7,6 +7,7 @@
 - `P90Config::validate` 与 `LuckTracker` 全部入口统一 `anyhow::Result`，与 `RiskConfig` 的错误契约对齐；`RiskGate::checkpoint_tight` 改名 `scenario_blocked`（字段语义由调用方判定）
 - 删除 `umaai-cli/src/setup.rs`（全仓零调用），`umasim` 降为 `umaai-cli` 的 dev-dependency
 - `flat_search.rs` 内联单测拆到 `flat_search/tests.rs`（主文件 2871 → 1434 行），deslop `long-file` 清零；拆分后 `umasim` 118 条测试全绿
+- `flat_search` 按策略拆分子模块：`flat_search/sh.rs`（ShRoundView / ShRanking / ShParams / ShOutcome + 默认排名与排列校验）、`flat_search/ucb.rs`（UCB 分配与选择器）；主文件 1365 → 976 行，公开路径由 `pub use sh::{ShRanking, ShRoundView}` 保持；默认与 `audit-arms` 两档测试、12 份 `search_root` 基线、剧本四行 baseline 均逐位不变
 - 启动器配置全接线：`LauncherConfig` 33 个字段全部有消费点（页眉 / 窗口标题、exe 名与在线子命令、数据与便携目录、插件三层目录、帧白名单、自检开关与超时、本地清单路径、程序频道协议值 / 文件表 / 指纹 / 临时目录），删除写死的 `PROGRAM_FILES` / `LAUNCHER_REL` / `THUMBPRINTS` / `WORK_ROOT` 等模块常量
 - 数据频道改由 `config.channels` 驱动：菜单项、启动自检与单频道更新都按 `ChannelSpec` 迭代，删除 `DataChannel` 三枚举与写死的频道顺序；新增 `channel.rs` 承载「落地目录 / 形态守卫 / schema 门控 / 本地版本标记」
 - 启动器共享底座抽成 `ui.rs`（错误类型 / 路径结构 / 控制台与上色），消除模块环；deslop 48 → 47（launcher module-cycle 清零）
