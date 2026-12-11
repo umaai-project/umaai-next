@@ -1,31 +1,32 @@
-//! 终端前端 bin `scenario`：装配一局样例剧本并打印
+//! 终端前端 bin `scenario`：装配一局样例剧本并打印，或进入在线示例循环
 //!
-//! 本 crate（`scenario-cli`）是终端前端业务：跑局入口（`scenario` / `random` / `manual` 训练员）；
-//! 在线决策外壳按需再加 bin。真实剧本仓的入口按宿主需要自定（终端 / Web / Android 各自装配自己的
-//! bin / lib）；本 bin 只是主线自测外壳，复用 `umaai-cli` 的呈现件（样例面，pub 面不承诺稳定）。
+//! 用法：
+//! - `scenario [训练员]`：跑局（缺省 `scenario`；可切 `random` / `manual`）；
+//! - `scenario online --root <目录>`：在线示例。目录含 `.portable` 时按真机目录监听，
+//!   否则按回放目录读帧；每帧输出一行 `protocol::output` JSON；
+//! - `scenario --version`：对齐启动器 `--version` 契约。
 //!
-//! 用法：`cargo run --release --bin scenario -- [训练员]`
-//! （缺省 `scenario`；可切 `random`——引擎随机基线、`manual`——无颜色人工选择；
-//! 数据根是代码级配置 [`DATA_ROOT`]，不暴露在命令行）
+//! 数据根是代码级配置 [`DATA_ROOT`]，不在命令行暴露。
 
 mod manual;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use scenario_core::{ScenarioConfig, ScenarioData, ScenarioTrainer, build_game};
 use umaai::Config;
+use umaai::protocol::{FrameKind, FrameSource, connected_payload, final_payload, plugin_dir};
 use umaai::runner::Runner;
 use umaai_cli::frontend::{PrintFrontend, PrintOptions, Verbosity};
+use umaai_cli::logging::init_logger;
 use umaai_cli::render::term;
 use umaai_core::Data;
 use umasim::trainer::RandomTrainer;
 
 /// 统一数据根（代码级配置）：引擎静态数据拷贝 + 剧本资产 + 双配置默认层
-///
-/// 建仓时把引擎 `gamedata/` 的六张静态表与 `ai_config.toml` 拷入 `data/`，之后拷仓即跑。
-/// 引擎覆盖层约定保留：工作目录放同名 `ai_config.toml` / `scenario_config.toml` 存在才合并。
 const DATA_ROOT: &str = "data";
 
 fn main() -> ExitCode {
@@ -38,11 +39,60 @@ fn main() -> ExitCode {
     }
 }
 
-/// 装配一局并跑到底（数据根为代码级配置；命令行只选训练员）
+/// 参数分派：版本 / 在线示例 / 跑局
 fn run() -> Result<()> {
-    // 训练员：scenario（样例策略，默认）/ random（引擎随机基线）
-    let trainer_name = std::env::args().nth(1).unwrap_or_else(|| "scenario".to_string());
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--version" | "-V") => {
+            println!("scenario {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("online") => run_online(args.collect()),
+        Some(trainer) => run_game(trainer),
+        None => run_game("scenario"),
+    }
+}
 
+/// 在线示例：真机目录监听或回放目录，逐帧输出 `protocol::output` JSON 行
+fn run_online(args: Vec<String>) -> Result<()> {
+    let mut root: Option<PathBuf> = None;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--root" => {
+                let value = iter.next().ok_or_else(|| anyhow!("--root 需要一个目录"))?;
+                root = Some(PathBuf::from(value));
+            }
+            other => return Err(anyhow!("未知参数 {other}（online 只支持 --root <目录>）")),
+        }
+    }
+    let root = root.unwrap_or_else(|| PathBuf::from("."));
+    init_logger("warn")?;
+    let mut source = if plugin_dir(&root).is_dir() {
+        FrameSource::open_live(&root)?
+    } else {
+        FrameSource::open_replay(&root)?
+    };
+    println!("{}", connected_payload(scenario_ai::SCENARIO_KEY));
+    while let Some(frame) = source.next_frame(Duration::from_millis(50))? {
+        match frame.kind {
+            // 真实循环用帧内回合替换示例回合；决策内容由剧本训练员产出
+            FrameKind::ThisTurn => println!("{}", scenario_ai::decision_example(0)),
+            FrameKind::FinalScore => println!(
+                "{}",
+                final_payload(0, scenario_ai::SCENARIO_KEY, true, None, None, None)
+            ),
+        }
+    }
+    println!(
+        "{}",
+        final_payload(0, scenario_ai::SCENARIO_KEY, true, None, None, Some("loop_finished"))
+    );
+    Ok(())
+}
+
+/// 装配一局并跑到底
+fn run_game(trainer_name: &str) -> Result<()> {
     // 配置两份同名不同位：默认层在数据根、覆盖层在当前目录（与引擎约定一致）
     let cfg = Config::load_with_overlay_file(DATA_ROOT, ".").context("载入配置失败")?;
     Data::init(DATA_ROOT)?;
@@ -60,7 +110,7 @@ fn run() -> Result<()> {
     let game = build_game(&cfg, data)?;
     // 规则主种子由 Runner 注入（`cfg.sim.seed`）：引擎两轴与剧本策略轴都按它派生
     let mut runner = Runner::new(&cfg, &mut fe)?;
-    match trainer_name.as_str() {
+    match trainer_name {
         "scenario" => {
             let trainer = ScenarioTrainer::new(scenario_cfg);
             runner.run_game(game, &trainer, None)?;

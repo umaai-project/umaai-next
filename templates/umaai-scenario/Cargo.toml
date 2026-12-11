@@ -15,6 +15,7 @@ members = [
     "crates/scenario-ai",
     "crates/scenario-cli",
     "crates/scenario-tools",
+    "crates/scenario-launcher",
 ]
 
 [workspace.package]
@@ -28,9 +29,12 @@ umaai-core = { path = "../../crates/umaai-core" }
 umasim = { path = "../../crates/umasim" }
 umaai = { path = "../../crates/umaai" }
 umaai-cli = { path = "../../crates/umaai-cli" }
+# 发布启动器（薄壳只依赖它，下载/验签逻辑都在引擎）
+umaai-launcher = { path = "../../crates/umaai-launcher" }
 
 # 本仓内部 crate（有消费者时再登记下一个）
 scenario-core = { path = "crates/scenario-core" }
+scenario-ai = { path = "crates/scenario-ai" }
 
 anyhow = "1.0.104"
 rand = { version = "0.9.5", features = ["std_rng"] }

@@ -1,0 +1,13 @@
+# 发布启动器薄壳：只注入 LauncherConfig，菜单 / 自检 / 更新都在引擎 `umaai-launcher`
+[package]
+name = "scenario-launcher"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "scenario-ai"
+path = "src/main.rs"
+
+[dependencies]
+umaai-launcher.workspace = true

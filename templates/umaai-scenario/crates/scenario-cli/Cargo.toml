@@ -1,6 +1,7 @@
-# 剧本终端前端：跑局 bin `scenario`
+# 剧本终端前端：跑局 bin `scenario` + 在线示例
 #
-# 复用 `umaai-cli` 的呈现件（样例面，pub 面不承诺稳定）。
+# 复用 `umaai-cli` 的呈现件（样例面，pub 面不承诺稳定）；在线示例只做命令行接线，
+# 真实宿主（Web / Android）自建帧循环。
 [package]
 name = "scenario-cli"
 version.workspace = true
@@ -13,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 scenario-core.workspace = true
+scenario-ai.workspace = true
 umaai-core.workspace = true
 umasim.workspace = true
 umaai.workspace = true

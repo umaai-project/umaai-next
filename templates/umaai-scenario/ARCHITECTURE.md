@@ -1,22 +1,23 @@
 # 架构概览（ARCHITECTURE）
 
-本仓是 `<剧本名>` 的 Rust 五 crate workspace 模板，按 `path` 或 `git` 依赖引用引擎稳定面（`umaai-core` / `umasim` / `umaai`）。领域术语见 [GLOSSARY.md](GLOSSARY.md)，机制公式与落点见 [docs/mechanism.md](docs/mechanism.md)。
+本仓是 `<剧本名>` 的 Rust 六 crate workspace 模板，按 `path` 或 `git` 依赖引用引擎稳定面（`umaai-core` / `umasim` / `umaai`）。领域术语见 [GLOSSARY.md](GLOSSARY.md)，机制公式与落点见 [docs/mechanism.md](docs/mechanism.md)。
 
 ## 1. Crate 拓扑与依赖边界
 
 ```text
-scenario-cli   ──▶ scenario-ai ──┐
-scenario-tools ──▶ scenario-sim ─┼─▶ scenario-core ──▶ 引擎 crate (umaai-core / umasim / umaai)
+scenario-cli      ──▶ scenario-ai ──┐
+scenario-tools    ──▶ scenario-sim ─┼─▶ scenario-core ──▶ 引擎 crate (umaai-core / umasim / umaai)
+scenario-launcher ──────────────────┴─▶ 引擎 umaai-launcher（发布组件）
 ```
 
-- **单向依赖，禁止反向依赖**：`scenario-core` 不得依赖任何业务 crate；`scenario-sim`（离线模拟）与 `scenario-ai`（在线决策）互不依赖且不得依赖 `scenario-cli`。
+- **单向依赖，禁止反向依赖**：`scenario-core` 不得依赖任何业务 crate；`scenario-sim`（离线模拟）与 `scenario-ai`（在线决策）互不依赖且不得依赖 `scenario-cli`；`scenario-launcher` 只依赖引擎 `umaai-launcher`，不被任何业务 crate 依赖。
 - **不碰引擎仓**：接入与维护剧本时引擎仓 `git diff` 应为空；确需新能力时回引擎按「带默认实现、非破坏」加钩子（准入判据：**跨剧本复用**且与具体剧本、算法无关）。
 - **按需加依赖**：重依赖各归其位（终端依赖只在 `scenario-cli`），对应业务真正用上之前不向 `Cargo.toml` 提前引入依赖或 feature。
 
 ## 2. 核心数据流
 
 - **离线模拟**：`data/`（`ScenarioData` + `ScenarioConfig`）→ `ScenarioGame`（`Stage` 阶段机驱动）→ `ScenarioView` 只读快照 → `ScenarioTrainer` 决策 → `scenario-sim`（基线裁判 / 批量跑局）/ `scenario-cli`（终端运行与 `manual` 核对面板）/ `scenario-tools`（测卡 / 复盘）。
-- **在线决策**：帧文件解析 → 局面还原 → 宿主自建帧驱动决策循环 → `scenario-cli` 在线外壳或 Web / Android 宿主。
+- **在线决策**：帧文件解析 → 局面还原 → 宿主自建帧驱动决策循环；`scenario-ai` 提供输出信封 / 终局帧 / 运气快照的最小接线，`scenario-cli` 的 `online` 给终端示例循环，Web / Android 宿主自建循环。
 
 ## 3. 各 Crate 与关键落点
 
@@ -34,18 +35,22 @@ scenario-tools ──▶ scenario-sim ─┼─▶ scenario-core ──▶ 引�
 
 - 负责跑一局、批量跑局、固定种子基线裁判与测卡测量函数；只出 lib，终端入口由 `scenario-cli` 承载。
 
-### `crates/scenario-ai`（在线决策 lib，骨架）
+### `crates/scenario-ai`（在线决策 lib，最小接线）
 
-- 负责帧段解析与决策循环（宿主自建，引擎只提供 `protocol` 无状态零件）；只出 lib，入口由 `scenario-cli` 或宿主承载。
+- `lib.rs`：`decision_example` 产出 `protocol::output::DecisionEnvelope` 10 字段信封；`luck_snapshot_example` 用 `umasim::luck` 推进一次决策点；`final_example` 解析 `protocol::final_score` 终局帧并产终局行。帧通道与决策循环归宿主，本 crate 不打印。
 
 ### `crates/scenario-cli`（终端入口，bin `scenario`）
 
-- `main.rs`：命令行入口（切换 `scenario` / `random` / `manual` 训练员）与静态 `DATA_ROOT` 注入。
+- `main.rs`：命令行入口（切换 `scenario` / `random` / `manual` 训练员、`--version`、`online --root <目录>`）与静态 `DATA_ROOT` 注入；`online` 优先按真机目录监听、无 `.portable` 时按回放目录读帧，逐帧打印 `protocol::output` JSON。
 - `manual.rs`：无颜色手动训练员（人工核对机制；消费 `ScenarioView`，不引终端重依赖）。
 
 ### `crates/scenario-tools`（外围工具，骨架）
 
 - 单 bin 多子命令，负责测卡与复盘等外围离线工具。
+
+### `crates/scenario-launcher`（发布启动器薄壳，bin `scenario-ai`）
+
+- `main.rs`：只声明 `LauncherConfig` 常量（品牌 / exe 名 / 目录布局 / 帧契约 / 自检参数 / 更新源 / 频道表 / 程序文件表）并调用 `umaai_launcher::run`；菜单、通道自检、数据更新、整包程序更新与验签都在引擎。
 
 ## 4. 常见改动快速定位
 
@@ -57,7 +62,9 @@ scenario-tools ──▶ scenario-sim ─┼─▶ scenario-core ──▶ 引�
 | 动作定义与结算入口 | `scenario-core/src/game/action.rs` |
 | 引擎契约接缝（`Game` / `FlatSearchGame`） | `scenario-core/src/game/traits.rs` |
 | 训练员决策逻辑 | `scenario-core/src/trainer.rs` |
-| 终端运行与手动核对面板 | `scenario-cli/src/{main.rs, manual.rs}` |
+| 终端运行、在线示例与手动核对面板 | `scenario-cli/src/{main.rs, manual.rs}` |
+| 发布启动器常量（品牌 / 频道 / 程序文件表） | `scenario-launcher/src/main.rs` |
+| 输出信封 / 终局帧 / 运气快照接线 | `scenario-ai/src/lib.rs` |
 
 ## 5. 架构硬约束与引擎契约速查
 
