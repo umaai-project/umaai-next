@@ -1,6 +1,6 @@
 # umaai-next
 
-赛马娘通用育成模拟与 AI 决策引擎仓（6 crate Rust workspace），为独立剧本仓提供引擎稳定面与开箱即用的剧本模板。架构约束见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，领域术语见 [`GLOSSARY.md`](GLOSSARY.md)，文档总索引见 [`docs/README.md`](docs/README.md)。
+赛马娘通用育成模拟与 AI 决策引擎仓（7 crate Rust workspace），为独立剧本仓提供引擎稳定面与开箱即用的剧本模板。架构约束见 [`ARCHITECTURE.md`](ARCHITECTURE.md)，领域术语见 [`GLOSSARY.md`](GLOSSARY.md)，文档总索引见 [`docs/README.md`](docs/README.md)。
 
 ## 1. Workspace 结构
 

@@ -1,6 +1,6 @@
 # 架构概览（ARCHITECTURE）
 
-本仓是 `umaai-next` 通用育成模拟与 AI 决策引擎的 6 crate Rust workspace；`templates/umaai-scenario/` 为独立剧本仓模板（根 workspace `exclude`）。领域术语见 [GLOSSARY.md](GLOSSARY.md)，机制规则见 [docs/mechanism.md](docs/mechanism.md)，剧本接入规范见 [docs/scenario/README.md](docs/scenario/README.md)。
+本仓是 `umaai-next` 通用育成模拟与 AI 决策引擎的 7 crate Rust workspace；`templates/umaai-scenario/` 为独立剧本仓模板（根 workspace `exclude`）。领域术语见 [GLOSSARY.md](GLOSSARY.md)，机制规则见 [docs/mechanism.md](docs/mechanism.md)，剧本接入规范见 [docs/scenario/README.md](docs/scenario/README.md)。
 
 ## 1. Crate 拓扑与依赖边界
 
@@ -27,13 +27,13 @@ umaai-update（零引擎依赖，独立于上述依赖链）
 
 ## 3. 各 Crate 与关键落点
 
-- **`crates/umaai-core`**：`rng.rs`（无状态流 + 三流原语）、`array.rs`、`crn.rs`、`stats.rs`、`score.rs`、`luck.rs`（零漂移运气与 P90 重开追踪）、`flags.rs`、`race_mask.rs`、`race_grades.rs`（比赛等级表按适性合并）、`diag.rs`、`error.rs`、`testing.rs`、`data/`（`DataSource` 抽象：`DirSource` / `MemorySource` + `manifest` 校验）、`gamedata/`（静态表纯 schema/DTO）。
-- **`crates/umasim`**：`game/`（`Game` / `Person` / `ActionEnum` / `TrainingValueSource` / `Trainer` 契约、`StageId`、`Uma`、`SupportCard`、`InheritInfo`）与 `game/base/`（`BaseGame`、`BasePerson`、`BaseAction`、`BasicGame`、`BasicStage`）；`search/`（`FlatSearch`、`FlatSearchGame`、`SearchConfig`、`ActionResult`、`SearchOutput`、`TerminalRecord`）；`trainer/`（参考训练员）。
+- **`crates/umaai-core`**：`rng.rs`（无状态流 + 三流原语）、`array.rs`、`crn.rs`、`stats.rs`、`score.rs`、`flags.rs`、`race_mask.rs`、`race_grades.rs`（比赛等级表按适性合并）、`diag.rs`、`error.rs`、`testing.rs`、`data/`（`DataSource` 抽象：`DirSource` / `MemorySource` + `manifest` 校验）、`gamedata/`（静态表纯 schema/DTO）。
+- **`crates/umasim`**：`game/`（`Game` / `Person` / `ActionEnum` / `TrainingValueSource` / `Trainer` 契约、`StageId`、`Uma`、`SupportCard`、`InheritInfo`）与 `game/base/`（`BaseGame`、`BasePerson`、`BaseAction`、`BasicGame`、`BasicStage`）；`search/`（`FlatSearch`、`FlatSearchGame`、`SearchConfig`、`ActionResult`、`SearchOutput`、`TerminalRecord`）；`luck.rs`（零漂移运气追踪与 P90 重开决策，纯计算）；`trainer/`（参考训练员）。
 - **`crates/umaai`**：`config/`（`Config` 与 `OverlayConfig` 覆盖层）、`runner.rs`、`frontend.rs`、`decision.rs`、`protocol/`（通用段 / 事件段 / 终局帧 / `channel` 帧通道与 `FrameSource`、`ReplaySource` 帧来源）。
-- **`crates/umaai-cli`**：`frontend.rs`（`PrintFrontend`）、`logging.rs`（`StderrLogger`）、`setup.rs`（基础局装配）、`render/`（`term` / `style` / `explain` / `panel` / `table`）；无 bin。
+- **`crates/umaai-cli`**：`frontend.rs`（`PrintFrontend`）、`logging.rs`（`StderrLogger`）、`render/`（`term` / `style` / `explain` / `panel` / `table`）；无 bin，`umasim` 只作单测依赖。
 - **`crates/umaai-tests`**：`lib.rs`（`Checker` 与 `testing` 夹具）、`baseline.rs`（基线模型 / 跑法 / 比对 / 读写）、`baselines/*.json`（L4 基线）、`tests/`（端到端与基线回归）。
 - **`crates/umaai-update`**：`channel.rs`、`manifest.rs`、`transport.rs`、`updater.rs`、`hash.rs`、`error.rs`、`testing.rs`（`TestTransport`）。
-- **`crates/umaai-launcher`**：`config.rs`（`LauncherConfig`：品牌 / exe 名 / 布局 / 帧契约 / 自检参数 / 更新源 / 频道表 / 程序更新）、`app.rs`（菜单 / 路径 / 控制台）、`startup.rs`（通道只读自检）、`update.rs`（数据频道更新）、`program.rs`（整包程序更新 + 验签）；**零模拟/搜索依赖**，剧本以编译期常量注入。
+- **`crates/umaai-launcher`**：`config.rs`（`LauncherConfig`：品牌 / exe 名 / 布局 / 帧契约 / 自检参数 / 更新源 / 频道表 / 程序更新，每个字段都有消费点）、`ui.rs`（错误类型 / 路径 / 控制台与上色）、`channel.rs`（`ChannelSpec` → 本地频道声明 / 落地目录 / 形态守卫 / 本地版本标记）、`app.rs`（菜单 / 子进程装配）、`startup.rs`（按频道表并发只读自检）、`update.rs`（单频道数据更新）、`program.rs`（整包程序更新 + 验签）；**零模拟/搜索依赖**，剧本以编译期常量注入，菜单、自检与更新均由频道表驱动。
 
 ## 4. 架构硬约束
 

@@ -115,8 +115,10 @@ pub struct ChannelSpec {
     pub dest: ChannelDest,
     /// 白名单口径
     pub guard: ChannelGuard,
-    /// 是否用本地 `data/manifest.json` 的 schema 版本门控
+    /// 是否用本地清单（`LauncherConfig::schema_manifest`）的 schema 版本门控
     pub schema_gated: bool,
+    /// 已安装版本标记文件名（相对落地目录）；`Latest` 时优先显示本地版本
+    pub local_version: Option<&'static str>,
 }
 
 /// 程序更新频道

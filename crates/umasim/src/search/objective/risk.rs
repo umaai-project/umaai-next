@@ -93,8 +93,8 @@ pub struct RiskGate {
     pub early_turn: bool,
     /// 自选比赛义务区间临近
     pub obligation_pending: bool,
-    /// 未来若干回合内有未达标的检查点
-    pub checkpoint_tight: bool,
+    /// 剧本专属门控（如未来若干回合内有未达标的检查点；由调用方判定）
+    pub scenario_blocked: bool,
     /// 马娘存在任意异常状态
     pub ill: bool,
 }
@@ -103,7 +103,7 @@ impl RiskGate {
     /// 门控是否全部放行
     #[must_use]
     pub const fn is_safe(self) -> bool {
-        !self.early_turn && !self.obligation_pending && !self.checkpoint_tight && !self.ill
+        !self.early_turn && !self.obligation_pending && !self.scenario_blocked && !self.ill
     }
 }
 
@@ -480,7 +480,7 @@ mod tests {
                 ..RiskGate::default()
             },
             RiskGate {
-                checkpoint_tight: true,
+                scenario_blocked: true,
                 ..RiskGate::default()
             },
             RiskGate {

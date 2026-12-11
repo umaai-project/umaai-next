@@ -16,38 +16,10 @@ use std::process::Command;
 use serde::Deserialize;
 use umaai_update::{FileEntry, HttpTransport, Source, Transport, hash, sha256_file};
 
-use crate::app::{Paint, Paths, Result, fail, platform_exe};
-use crate::config::LauncherConfig;
+use crate::config::{LauncherConfig, ProgramConfig};
+use crate::ui::{Paint, Paths, Result, fail, platform_exe};
 
-/// 远端频道目录名
-const CHANNEL: &str = "program";
-/// 清单协议版本
-const PROTOCOL: u32 = 1;
-/// 解压与下载的临时根（相对安装根）
-const WORK_ROOT: &str = ".umaai-update";
-/// 程序频道在临时根下的子目录
-const TEMP_DIR: &str = "program";
-/// 包内文件白名单（字典序；清单必须与它严格相等）
-const PROGRAM_FILES: [&str; 9] = [
-    "bin/matsuri.exe",
-    "data/ai_config.toml",
-    "data/constants.json",
-    "data/distilled.toml",
-    "data/events.json",
-    "data/manifest.json",
-    "data/matsuri_config.toml",
-    "data/scenario_matsuri.json",
-    "matsuri-ai.exe",
-];
-/// 允许的签名证书指纹（自签 `CN=UmaAI`）
-#[cfg(windows)]
-const SIGNER_THUMBPRINTS: [&str; 1] = ["327CCE93FC7AAA25CD88CADD5C7280B9FFA58E92"];
-/// 更新完成后由新进程读取的标记环境变量
-const UPDATED_ENV: &str = "MATSURI_UPDATED";
-/// 启动器本体在包内的相对路径（最后落地）
-const LAUNCHER_REL: &str = "matsuri-ai.exe";
-/// 核心程序在包内的相对路径
-const CORE_REL: &str = "bin/matsuri.exe";
+// 程序频道的一切协议值（频道名 / 协议版本 / 文件白名单 / 指纹 / 临时目录）都来自配置。
 
 /// 程序更新清单（`program/update.json`）
 #[derive(Debug, Deserialize)]
@@ -80,13 +52,14 @@ struct Package {
 /// 执行一次检查、确认、更新；启动器有变化时重启并退出
 pub(super) fn run(paths: &Paths, paint: &Paint, config: &LauncherConfig) -> Result<()> {
     let source = crate::update::source(config)?;
+    let program = &config.program;
     let transport = HttpTransport::new();
 
     println!();
     println!("提示：更新程序前请退出在线模式；小黑板可保持运行（本体不参与更新）。");
     println!("{}", paint.bold("检查程序更新…"));
-    let manifest = fetch_manifest(&source, &transport)?;
-    let pending = pending_files(&paths.install_dir, &manifest);
+    let manifest = fetch_manifest(&source, &transport, program)?;
+    let pending = pending_files(&paths.install_dir, &manifest, program);
     if pending.is_empty() {
         println!("{} 已是最新：v{}", paint.green("●"), version_text(&manifest));
         return Ok(());
@@ -107,31 +80,31 @@ pub(super) fn run(paths: &Paths, paint: &Paint, config: &LauncherConfig) -> Resu
         return Ok(());
     }
 
-    let temp = paths.install_dir.join(WORK_ROOT).join(TEMP_DIR);
+    let temp = paths.install_dir.join(program.work_root).join(program.temp_dir);
     if temp.exists() {
         fs::remove_dir_all(&temp)?;
     }
     fs::create_dir_all(&temp)?;
     let zip_path = temp.join(&manifest.package.name);
     println!("{}", paint.bold("下载程序包…"));
-    download(&source, &transport, &manifest.package, &zip_path)?;
+    download(&source, &transport, &manifest.package, &zip_path, program)?;
 
     println!("{}", paint.bold("解压并校验…"));
     let extract = temp.join("extract");
     extract_package(&zip_path, &extract, &manifest)?;
-    verify_signature(&extract)?;
+    verify_signature(&extract, program)?;
 
     println!("{}", paint.bold("替换程序文件…"));
-    let restart = pending.iter().any(|entry| entry.path == LAUNCHER_REL);
-    if let Err(err) = install(&paths.install_dir, &extract, &manifest) {
+    let restart = pending.iter().any(|entry| entry.path == program.launcher_rel);
+    if let Err(err) = install(&paths.install_dir, &extract, &manifest, program) {
         // 失败保留临时目录供排查（成功路径由 cleanup_after_install 清理）
         return Err(fail(format!("{err}（临时目录已保留：{}）", temp.display())));
     }
-    cleanup_after_install(&paths.install_dir, restart);
+    cleanup_after_install(&paths.install_dir, restart, program);
 
     if restart {
         println!("程序已更新，正在重启启动器…");
-        restart_self(&paths.install_dir)?;
+        restart_self(&paths.install_dir, program)?;
         std::process::exit(0);
     }
     println!("{} 程序已更新：v{}", paint.green("●"), version_text(&manifest));
@@ -142,8 +115,8 @@ pub(super) fn run(paths: &Paths, paint: &Paint, config: &LauncherConfig) -> Resu
 /// 启动时清理上次更新留下的 `.old` 备份与空临时目录，并在被拉起时提示已更新
 pub(super) fn startup(config: &LauncherConfig, install_dir: &Path) {
     let program = &config.program;
-    for rel in PROGRAM_FILES {
-        remove_with_retry(&old_path(&local_path(install_dir, rel)));
+    for &rel in program.files {
+        remove_with_retry(&old_path(&local_path(install_dir, rel, program)));
     }
     let _ = fs::remove_dir(install_dir.join(program.work_root));
     if std::env::var(program.updated_env).is_ok() {
@@ -154,15 +127,15 @@ pub(super) fn startup(config: &LauncherConfig, install_dir: &Path) {
 /// 更新成功后清理：临时目录整个删除；非启动器的 `.old` 当场删掉。
 ///
 /// 启动器自身正占用 `.old`（自己的镜像），交给新进程的 [`startup`] 重试删除。
-fn cleanup_after_install(install_dir: &Path, restart: bool) {
-    let work = install_dir.join(WORK_ROOT);
-    let _ = fs::remove_dir_all(work.join(TEMP_DIR));
+fn cleanup_after_install(install_dir: &Path, restart: bool, program: &ProgramConfig) {
+    let work = install_dir.join(program.work_root);
+    let _ = fs::remove_dir_all(work.join(program.temp_dir));
     let _ = fs::remove_dir(work);
-    for rel in PROGRAM_FILES {
-        if restart && rel == LAUNCHER_REL {
+    for &rel in program.files {
+        if restart && rel == program.launcher_rel {
             continue;
         }
-        let _ = fs::remove_file(old_path(&local_path(install_dir, rel)));
+        let _ = fs::remove_file(old_path(&local_path(install_dir, rel, program)));
     }
 }
 
@@ -202,24 +175,28 @@ pub(super) fn package_size(manifest: &ProgramManifest) -> u64 {
 }
 
 /// 拉取并校验清单（启动自检只走到这一步，不下载整包）
-pub(super) fn fetch_manifest(source: &Source, transport: &dyn Transport) -> Result<ProgramManifest> {
-    let url = source.manifest_url(CHANNEL);
+pub(super) fn fetch_manifest(
+    source: &Source,
+    transport: &dyn Transport,
+    program: &ProgramConfig,
+) -> Result<ProgramManifest> {
+    let url = source.manifest_url(program.channel);
     let mut buf = Vec::new();
     transport
         .download(&url, source.headers(), &mut buf)
         .map_err(|err| fail(format!("拉取程序清单失败：{err}")))?;
     let manifest: ProgramManifest =
         serde_json::from_slice(&buf).map_err(|err| fail(format!("解析程序清单失败：{err}")))?;
-    validate(&manifest)?;
+    validate(&manifest, program)?;
     Ok(manifest)
 }
 
 /// 校验协议、包名与文件集合（白名单必须严格相等）
-fn validate(manifest: &ProgramManifest) -> Result<()> {
-    if manifest.protocol != PROTOCOL {
+fn validate(manifest: &ProgramManifest, program: &ProgramConfig) -> Result<()> {
+    if manifest.protocol != program.protocol {
         return Err(fail(format!(
-            "程序清单协议 {} 不被支持（本程序支持 {PROTOCOL}，需更新程序）",
-            manifest.protocol
+            "程序清单协议 {} 不被支持（本程序支持 {}，需更新程序）",
+            manifest.protocol, program.protocol
         )));
     }
     let name = manifest.package.name.as_str();
@@ -234,9 +211,10 @@ fn validate(manifest: &ProgramManifest) -> Result<()> {
     }
     let mut got: Vec<&str> = manifest.files.iter().map(|file| file.path.as_str()).collect();
     got.sort_unstable();
-    if got != PROGRAM_FILES {
+    if got != program.files {
         return Err(fail(format!(
-            "程序清单文件集合与本地约定不一致：远端 {got:?}，只允许 {PROGRAM_FILES:?}"
+            "程序清单文件集合与本地约定不一致：远端 {got:?}，只允许 {:?}",
+            program.files
         )));
     }
     for entry in &manifest.files {
@@ -248,11 +226,15 @@ fn validate(manifest: &ProgramManifest) -> Result<()> {
 }
 
 /// 待更新文件（本地缺失或摘要不同）
-pub(super) fn pending_files<'a>(install: &Path, manifest: &'a ProgramManifest) -> Vec<&'a FileEntry> {
+pub(super) fn pending_files<'a>(
+    install: &Path,
+    manifest: &'a ProgramManifest,
+    program: &ProgramConfig,
+) -> Vec<&'a FileEntry> {
     manifest
         .files
         .iter()
-        .filter(|entry| !local_matches(&local_path(install, &entry.path), entry))
+        .filter(|entry| !local_matches(&local_path(install, &entry.path, program), entry))
         .collect()
 }
 
@@ -267,12 +249,25 @@ fn local_matches(path: &Path, entry: &FileEntry) -> bool {
 }
 
 /// 包内相对路径映射到安装目录（两个 exe 走平台文件名）
-fn local_path(install: &Path, rel: &str) -> PathBuf {
-    match rel {
-        LAUNCHER_REL => install.join(platform_exe("matsuri-ai")),
-        CORE_REL => install.join("bin").join(platform_exe("matsuri")),
-        _ => install.join(rel),
+fn local_path(install: &Path, rel: &str, program: &ProgramConfig) -> PathBuf {
+    if rel == program.launcher_rel {
+        return install.join(platform_exe(strip_exe(rel)));
     }
+    if rel == program.core_rel {
+        let path = Path::new(rel);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let dir = path.parent().unwrap_or_else(|| Path::new(""));
+        return install.join(dir).join(platform_exe(strip_exe(&name)));
+    }
+    install.join(rel)
+}
+
+/// 去掉 Windows 扩展名：本地文件名统一由 platform_exe 决定
+fn strip_exe(rel: &str) -> &str {
+    rel.strip_suffix(".exe").unwrap_or(rel)
 }
 
 /// 备份文件名：同目录 `<文件名>.old`
@@ -285,8 +280,14 @@ fn old_path(path: &Path) -> PathBuf {
 }
 
 /// 下载整包并校验尺寸与 sha256
-fn download(source: &Source, transport: &dyn Transport, package: &Package, dest: &Path) -> Result<()> {
-    let url = source.file_url(CHANNEL, &package.name);
+fn download(
+    source: &Source,
+    transport: &dyn Transport,
+    package: &Package,
+    dest: &Path,
+    program: &ProgramConfig,
+) -> Result<()> {
+    let url = source.file_url(program.channel, &package.name);
     let mut file = fs::File::create(dest)?;
     let written = transport
         .download(&url, source.headers(), &mut file)
@@ -346,12 +347,12 @@ struct Placed {
 }
 
 /// 备份并替换：启动器最后落地，任一失败回滚已替换项
-fn install(install_dir: &Path, extract: &Path, manifest: &ProgramManifest) -> Result<()> {
+fn install(install_dir: &Path, extract: &Path, manifest: &ProgramManifest, program: &ProgramConfig) -> Result<()> {
     let mut order: Vec<&FileEntry> = manifest.files.iter().collect();
-    order.sort_by_key(|entry| entry.path == LAUNCHER_REL);
+    order.sort_by_key(|entry| entry.path == program.launcher_rel);
     let mut placed: Vec<Placed> = Vec::with_capacity(order.len());
     for entry in order {
-        let target = local_path(install_dir, &entry.path);
+        let target = local_path(install_dir, &entry.path, program);
         let src = extract.join(&entry.path);
         match place_one(&src, &target) {
             Ok(backup) => placed.push(Placed { target, backup }),
@@ -402,11 +403,11 @@ fn rollback(placed: &[Placed]) {
 }
 
 /// 拉起新启动器（带「已更新」标记），由调用方退出当前进程
-fn restart_self(install_dir: &Path) -> Result<()> {
-    let exe = local_path(install_dir, LAUNCHER_REL);
+fn restart_self(install_dir: &Path, program: &ProgramConfig) -> Result<()> {
+    let exe = local_path(install_dir, program.launcher_rel, program);
     Command::new(&exe)
         .current_dir(install_dir)
-        .env(UPDATED_ENV, "1")
+        .env(program.updated_env, "1")
         .spawn()
         .map(|_| ())
         .map_err(|err| fail(format!("拉起新启动器失败：{err}（可手工运行 {}）", exe.display())))
@@ -414,11 +415,12 @@ fn restart_self(install_dir: &Path) -> Result<()> {
 
 /// 校验两个 exe 的 Authenticode 指纹（自签根不受信任属预期，不要求 Valid）
 #[cfg(windows)]
-fn verify_signature(extract: &Path) -> Result<()> {
-    for rel in [LAUNCHER_REL, CORE_REL] {
+fn verify_signature(extract: &Path, program: &ProgramConfig) -> Result<()> {
+    for rel in [program.launcher_rel, program.core_rel] {
         let path = extract.join(rel);
         let (status, thumbprint) = signature_of(&path)?;
-        if !SIGNER_THUMBPRINTS
+        if !program
+            .thumbprints
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(&thumbprint))
         {
@@ -433,7 +435,7 @@ fn verify_signature(extract: &Path) -> Result<()> {
 
 /// 非 Windows 不支持程序更新（需要 Authenticode 验签）
 #[cfg(not(windows))]
-fn verify_signature(_extract: &Path) -> Result<()> {
+fn verify_signature(_extract: &Path, _program: &ProgramConfig) -> Result<()> {
     Err(fail("程序更新仅支持 Windows（需要 Authenticode 验签）"))
 }
 
@@ -469,19 +471,20 @@ fn signature_of(path: &Path) -> Result<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testconfig::{MATSURI, ONSEN};
 
     /// 测试临时目录：放测试二进制旁边（target 内可写），沙箱下系统临时目录不可写
     fn temp_base() -> std::path::PathBuf {
         std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-            .map_or_else(std::env::temp_dir, |p| p.join("tmp-tests"))
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .map_or_else(std::env::temp_dir, |path| path.join("tmp-tests"))
     }
 
     /// 造一份最小清单（files 为白名单全集）
     fn manifest(name: &str, files: &[&str]) -> ProgramManifest {
         ProgramManifest {
-            protocol: PROTOCOL,
+            protocol: MATSURI.program.protocol,
             version: "20261109".to_string(),
             date: None,
             package: Package {
@@ -503,35 +506,37 @@ mod tests {
     /// 白名单本身必须按字典序排列（集合比较依赖它）
     #[test]
     fn program_files_sorted() {
-        let mut sorted = PROGRAM_FILES;
+        let mut sorted = MATSURI.program.files.to_vec();
         sorted.sort_unstable();
-        assert_eq!(sorted, PROGRAM_FILES);
+        assert_eq!(sorted, MATSURI.program.files.to_vec());
     }
 
     /// 清单文件集合严格等于白名单，多一个少一个都拒绝
     #[test]
     fn validate_rejects_extra_or_missing() {
-        assert!(validate(&manifest("app.zip", &PROGRAM_FILES)).is_ok());
-        let mut extra = PROGRAM_FILES.to_vec();
+        let files = MATSURI.program.files;
+        assert!(validate(&manifest("app.zip", files), &MATSURI.program).is_ok());
+        let mut extra = files.to_vec();
         extra.push("data/umaDB.json");
-        assert!(validate(&manifest("app.zip", &extra)).is_err());
-        assert!(validate(&manifest("app.zip", &PROGRAM_FILES[1..])).is_err());
+        assert!(validate(&manifest("app.zip", &extra), &MATSURI.program).is_err());
+        assert!(validate(&manifest("app.zip", &files[1..]), &MATSURI.program).is_err());
     }
 
     /// 包名必须是单段 zip
     #[test]
     fn validate_rejects_bad_package_name() {
-        assert!(validate(&manifest("../app.zip", &PROGRAM_FILES)).is_err());
-        assert!(validate(&manifest("a/b.zip", &PROGRAM_FILES)).is_err());
-        assert!(validate(&manifest("app.tar", &PROGRAM_FILES)).is_err());
+        let files = MATSURI.program.files;
+        assert!(validate(&manifest("../app.zip", files), &MATSURI.program).is_err());
+        assert!(validate(&manifest("a/b.zip", files), &MATSURI.program).is_err());
+        assert!(validate(&manifest("app.tar", files), &MATSURI.program).is_err());
     }
 
     /// 协议版本不符即拒绝
     #[test]
     fn validate_rejects_protocol() {
-        let mut bad = manifest("app.zip", &PROGRAM_FILES);
+        let mut bad = manifest("app.zip", MATSURI.program.files);
         bad.protocol = 2;
-        assert!(validate(&bad).is_err());
+        assert!(validate(&bad, &MATSURI.program).is_err());
     }
 
     /// 待更新判定：缺失算待更新，写入相同内容后不再待更新
@@ -542,15 +547,18 @@ mod tests {
         fs::create_dir_all(dir.join("data")).unwrap();
         let body = b"hello";
         let digest = hash::sha256_hex(body);
-        let mut entry = manifest("app.zip", &PROGRAM_FILES);
+        let mut entry = manifest("app.zip", MATSURI.program.files);
         entry.files = vec![FileEntry {
             path: "data/events.json".to_string(),
             size: body.len() as u64,
             sha256: digest,
         }];
-        assert_eq!(pending_files(&dir, &entry).len(), 1, "缺失应待更新");
+        assert_eq!(pending_files(&dir, &entry, &MATSURI.program).len(), 1, "缺失应待更新");
         fs::write(dir.join("data/events.json"), body).unwrap();
-        assert!(pending_files(&dir, &entry).is_empty(), "一致后应无待更新");
+        assert!(
+            pending_files(&dir, &entry, &MATSURI.program).is_empty(),
+            "一致后应无待更新"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -578,7 +586,7 @@ mod tests {
             writer.write_all(b"x").unwrap();
             writer.finish().unwrap();
         }
-        let manifest = manifest("app.zip", &PROGRAM_FILES);
+        let manifest = manifest("app.zip", MATSURI.program.files);
         assert!(
             extract_package(&zip_path, &dir.join("out"), &manifest).is_err(),
             "清单外条目必须被拒绝"
@@ -586,7 +594,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 替换成功后旧文件留在同目录 `.old`
+    /// 替换成功后旧文件留在同目录 .old
     #[test]
     fn install_keeps_old_backup() {
         let dir = temp_base().join(format!("matsuri-program-install-{}", std::process::id()));
@@ -598,7 +606,7 @@ mod tests {
         fs::write(install_dir.join("data/events.json"), b"old").unwrap();
         fs::write(extract.join("data/events.json"), b"new").unwrap();
         let manifest = ProgramManifest {
-            protocol: PROTOCOL,
+            protocol: MATSURI.program.protocol,
             version: "v".to_string(),
             date: None,
             package: Package {
@@ -612,7 +620,7 @@ mod tests {
                 sha256: hash::sha256_hex(b"new"),
             }],
         };
-        install(&install_dir, &extract, &manifest).unwrap();
+        install(&install_dir, &extract, &manifest, &MATSURI.program).unwrap();
         assert_eq!(fs::read(install_dir.join("data/events.json")).unwrap(), b"new");
         assert_eq!(
             fs::read(install_dir.join("data/events.json.old")).unwrap(),
@@ -622,23 +630,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 成功后清理临时目录与非启动器 `.old`；启动器自身留给新进程
+    /// 成功后清理临时目录与非启动器 .old；启动器自身留给新进程
     #[test]
     fn cleanup_removes_temp_and_old() {
         let dir = temp_base().join(format!("matsuri-program-clean-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let install_dir = dir.join("app");
-        fs::create_dir_all(install_dir.join(WORK_ROOT).join(TEMP_DIR).join("extract")).unwrap();
-        fs::write(install_dir.join(WORK_ROOT).join(TEMP_DIR).join("x"), b"x").unwrap();
+        let work = install_dir
+            .join(MATSURI.program.work_root)
+            .join(MATSURI.program.temp_dir);
+        fs::create_dir_all(work.join("extract")).unwrap();
+        fs::write(work.join("x"), b"x").unwrap();
         fs::create_dir_all(install_dir.join("data")).unwrap();
-        let asset = local_path(&install_dir, "data/events.json");
-        let launcher = local_path(&install_dir, LAUNCHER_REL);
+        let asset = local_path(&install_dir, "data/events.json", &MATSURI.program);
+        let launcher = local_path(&install_dir, MATSURI.program.launcher_rel, &MATSURI.program);
         fs::write(old_path(&asset), b"old").unwrap();
         fs::write(old_path(&launcher), b"old").unwrap();
 
-        cleanup_after_install(&install_dir, true);
+        cleanup_after_install(&install_dir, true, &MATSURI.program);
 
-        assert!(!install_dir.join(WORK_ROOT).exists(), "临时目录应整体删除");
+        assert!(
+            !install_dir.join(MATSURI.program.work_root).exists(),
+            "临时目录应整体删除"
+        );
         assert!(!old_path(&asset).exists(), "资产 .old 应当场删除");
         assert!(old_path(&launcher).exists(), "启动器 .old 由新进程清理，此处保留");
         let _ = fs::remove_dir_all(&dir);
@@ -656,7 +670,7 @@ mod tests {
         fs::write(install_dir.join("data/events.json"), b"old").unwrap();
         fs::write(extract.join("data/events.json"), b"new").unwrap();
         let manifest = ProgramManifest {
-            protocol: PROTOCOL,
+            protocol: MATSURI.program.protocol,
             version: "v".to_string(),
             date: None,
             package: Package {
@@ -677,12 +691,33 @@ mod tests {
                 },
             ],
         };
-        assert!(install(&install_dir, &extract, &manifest).is_err(), "缺源文件应失败");
+        assert!(
+            install(&install_dir, &extract, &manifest, &MATSURI.program).is_err(),
+            "缺源文件应失败"
+        );
         assert_eq!(
             fs::read(install_dir.join("data/events.json")).unwrap(),
             b"old",
             "已替换项应回滚"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 第二套配置：包内 exe 路径按 config 的 exe 名映射，普通资产原样拼接
+    #[test]
+    fn local_path_follows_config() {
+        let install = Path::new("/app");
+        assert_eq!(
+            local_path(install, ONSEN.program.launcher_rel, &ONSEN.program),
+            install.join(platform_exe("onsen-ai"))
+        );
+        assert_eq!(
+            local_path(install, ONSEN.program.core_rel, &ONSEN.program),
+            install.join("bin").join(platform_exe("onsen"))
+        );
+        assert_eq!(
+            local_path(install, "data/a.json", &ONSEN.program),
+            install.join("data/a.json")
+        );
     }
 }

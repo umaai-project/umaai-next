@@ -1,17 +1,20 @@
-//! 发布启动器 `matsuri-ai`：菜单、子进程装配、小黑板启动、通道只读体检、更新子菜单与启动自检。
+//! 通用发布启动器：菜单、子进程装配、同伴程序拉起、通道只读体检、更新子菜单与启动自检。
 //!
-//! 只做七件事：解析工作目录与游戏根、按选项启动 `bin/matsuri.exe`、
-//! 另开控制台窗口拉起同目录小黑板（URA）、只读体检、按频道更新（AI 数据 / 小黑板数据 /
-//! 小黑板插件 / 程序本体，收在更新子菜单里）、启动时只读自检四份清单（只显示结论）。
-//! 不改核心 CLI、不落日志；数据只写 `data/` 与 `.portable/`，程序更新只写程序本体与程序资产。
+//! 只做七件事：解析工作目录与游戏根、按选项启动核心程序、
+//! 另开控制台窗口拉起同伴程序、只读体检、按配置的频道表更新数据与程序本体、
+//! 启动时只读自检每份清单（只显示结论）。剧本差异全部来自 [`LauncherConfig`]：
+//! 品牌文案、可执行文件名、目录布局、帧契约、自检参数、更新源与频道表。
 //!
-//! 两条数据路径勿混：`data/` 由核心 CLI 的 `DATA_ROOT="data"` 按子进程 cwd 解析；
-//! 真机帧由 `--root` 指向的游戏根拼 `.portable/PluginData/SendGameStatusPlugin`。
+//! 不改核心 CLI、不落日志；数据只写配置里的数据目录与便携目录，程序更新只写程序本体与程序资产。
 //!
-//! 小黑板是 Terminal.Gui 常驻 TUI（stdin / stdout 被重定向即报错退出），
+//! 两条数据路径勿混：数据目录由核心 CLI 按子进程 cwd 解析；
+//! 真机帧由 `--root` 指向的游戏根拼「便携目录 / 插件父层 / 插件名」。
+//!
+//! 同伴程序是 Terminal.Gui 常驻 TUI（stdin / stdout 被重定向即报错退出），
 //! 必须用 `CREATE_NEW_CONSOLE` 独立窗口启动，否则菜单与在线模式互相占屏。
 
 use crate::config::LauncherConfig;
+use crate::ui::{Paint, Paths, Result, console, platform_exe};
 use crate::{program, startup, update};
 
 use std::fs;
@@ -22,36 +25,42 @@ use std::time::{Duration, SystemTime};
 
 use inquire::Select;
 
-/// 主菜单项：TTY 下由 inquire 渲染，非 TTY 下按 `key()` 编号打印
-const ITEMS: [Item; 5] = [Item::Online, Item::Blackboard, Item::Check, Item::Updates, Item::Quit];
-
-/// 更新子菜单项（各项只跑自己的频道）
-const UPDATE_ITEMS: [UpdateItem; 6] = [
-    UpdateItem::Check,
-    UpdateItem::AiData,
-    UpdateItem::UraData,
-    UpdateItem::Plugins,
-    UpdateItem::Program,
-    UpdateItem::Back,
-];
-
-/// 一份可渲染的菜单项：`key()` 供非 TTY 编号输入，`label()` 按自检结论追加后缀
-trait MenuEntry: Copy {
-    /// 非 TTY 兜底编号（末项为 0）
-    fn key(self) -> &'static str;
-
+/// 一屏菜单项：编号按位置生成（末项为 0），标签由调用方按状态拼好
+struct Choice<T> {
+    /// 非 TTY 输入的编号
+    key: String,
     /// 菜单显示文本
-    fn label(self, up: &startup::Status) -> String;
+    label: String,
+    /// 选中后分派的值
+    value: T,
 }
 
-/// 主菜单选项（枚举化，避免标签 / 索引 / 编号三处各写一遍而失步）
+/// 给菜单项编号：第 1..N 项为 1..N，最后一项固定 0（退出 / 返回）
+fn numbered<T: Copy>(entries: Vec<(String, T)>) -> Vec<Choice<T>> {
+    let last = entries.len().saturating_sub(1);
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, (label, value))| Choice {
+            key: if index == last {
+                "0".to_string()
+            } else {
+                (index + 1).to_string()
+            },
+            label,
+            value,
+        })
+        .collect()
+}
+
+/// 主菜单选项
 #[derive(Clone, Copy)]
 enum Item {
     /// 在线模式：长驻监听真机帧
     Online,
-    /// 另开窗口拉起同目录小黑板
+    /// 另开窗口拉起同伴程序
     Blackboard,
-    /// 小黑板通道只读体检
+    /// 同伴程序通道只读体检
     Check,
     /// 进入更新子菜单
     Updates,
@@ -59,315 +68,52 @@ enum Item {
     Quit,
 }
 
-impl Item {
-    /// 菜单基础文本（不含自检后缀）
-    fn base(self, up: &startup::Status) -> String {
-        match self {
-            Item::Online => "在线模式（默认，回车）".to_string(),
-            Item::Blackboard => "启动小黑板".to_string(),
-            Item::Check => "检查小黑板连接".to_string(),
-            Item::Updates => match up.pending_count() {
-                0 => "更新与插件（联网）".to_string(),
-                count => format!("更新与插件（联网） · {count} 项可更新"),
-            },
-            Item::Quit => "退出".to_string(),
-        }
-    }
+/// 主菜单条目（更新项后缀按自检结论拼）
+fn main_menu(up: &startup::Status) -> Vec<Choice<Item>> {
+    let updates = match up.pending_count() {
+        0 => "更新与插件（联网）".to_string(),
+        count => format!("更新与插件（联网） · {count} 项可更新"),
+    };
+    numbered(vec![
+        ("在线模式（默认，回车）".to_string(), Item::Online),
+        ("启动小黑板".to_string(), Item::Blackboard),
+        ("检查小黑板连接".to_string(), Item::Check),
+        (updates, Item::Updates),
+        ("退出".to_string(), Item::Quit),
+    ])
 }
 
-impl MenuEntry for Item {
-    fn key(self) -> &'static str {
-        match self {
-            Item::Online => "1",
-            Item::Blackboard => "2",
-            Item::Check => "3",
-            Item::Updates => "4",
-            Item::Quit => "0",
-        }
-    }
-
-    fn label(self, up: &startup::Status) -> String {
-        self.base(up)
-    }
-}
-
-/// 更新子菜单选项：每个更新入口只跑自己的频道
+/// 更新子菜单选项：每个数据频道一项，另加只读检查、程序更新与返回
 #[derive(Clone, Copy)]
 enum UpdateItem {
     /// 重跑一次只读自检，刷新头部与后缀
     Check,
-    /// `ai_data`
-    AiData,
-    /// `ura_data`（`.portable/` 根下的 `.br`）
-    UraData,
-    /// `ura_plugins`（`.portable/Plugins/*.zip`）
-    Plugins,
-    /// `program`（整包更新程序本体）
+    /// 第 `index` 个数据频道
+    Data(usize),
+    /// 程序频道（整包更新程序本体）
     Program,
     /// 回主菜单
     Back,
 }
 
-impl UpdateItem {
-    /// 菜单基础文本
-    fn base(self) -> &'static str {
-        match self {
-            UpdateItem::Check => "检查更新（只读，刷新状态）",
-            UpdateItem::AiData => "更新 AI 数据",
-            UpdateItem::UraData => "更新小黑板数据",
-            UpdateItem::Plugins => "更新小黑板插件",
-            UpdateItem::Program => "更新程序本体",
-            UpdateItem::Back => "返回主菜单",
-        }
+/// 更新子菜单条目（顺序：检查 → 各数据频道 → 程序 → 返回）
+fn update_entries(config: &LauncherConfig, up: &startup::Status) -> Vec<Choice<UpdateItem>> {
+    let mut entries: Vec<(String, UpdateItem)> = Vec::with_capacity(config.channels.len() + 3);
+    entries.push(("检查更新（只读，刷新状态）".to_string(), UpdateItem::Check));
+    for (index, spec) in config.channels.iter().enumerate() {
+        let suffix = if up.channel_pending(index) { " · 有更新" } else { "" };
+        entries.push((format!("更新 {}{suffix}", spec.label), UpdateItem::Data(index)));
     }
-
-    /// 该入口对应的频道是否待更新
-    fn pending(self, up: &startup::Status) -> bool {
-        match self {
-            UpdateItem::AiData => up.ai_data_pending(),
-            UpdateItem::UraData => up.ura_data_pending(),
-            UpdateItem::Plugins => up.plugins_pending(),
-            UpdateItem::Program => up.program_pending(),
-            UpdateItem::Check | UpdateItem::Back => false,
-        }
-    }
-
-    /// 该入口对应的数据频道（检查项与返回项没有）
-    fn channel(self) -> Option<update::DataChannel> {
-        match self {
-            UpdateItem::AiData => Some(update::DataChannel::AiData),
-            UpdateItem::UraData => Some(update::DataChannel::UraData),
-            UpdateItem::Plugins => Some(update::DataChannel::Plugins),
-            UpdateItem::Check | UpdateItem::Program | UpdateItem::Back => None,
-        }
-    }
-}
-
-impl MenuEntry for UpdateItem {
-    fn key(self) -> &'static str {
-        match self {
-            UpdateItem::Check => "1",
-            UpdateItem::AiData => "2",
-            UpdateItem::UraData => "3",
-            UpdateItem::Plugins => "4",
-            UpdateItem::Program => "5",
-            UpdateItem::Back => "0",
-        }
-    }
-
-    fn label(self, up: &startup::Status) -> String {
-        if self.pending(up) {
-            format!("{} · 有更新", self.base())
-        } else {
-            self.base().to_string()
-        }
-    }
+    let suffix = if up.program_pending() { " · 有更新" } else { "" };
+    entries.push((format!("更新程序本体{suffix}"), UpdateItem::Program));
+    entries.push(("返回主菜单".to_string(), UpdateItem::Back));
+    numbered(entries)
 }
 
 /// 头部信息：标题分隔线长度（列）
 const SEPARATOR_COLS: usize = 46;
 /// 头部信息：标签列显示宽度（4 个全角字 + 2 列间隔）
 const LABEL_COLS: usize = 10;
-
-/// 游戏根下的 `.portable` 目录名（与引擎 `channel.rs` 约定一致）
-pub(crate) const PORTABLE_DIR: &str = ".portable";
-/// 插件输出目录的中间层
-const PLUGIN_PARENT: &str = "PluginData";
-/// 小黑板插件目录名
-const PLUGIN_NAME: &str = "SendGameStatusPlugin";
-/// 回合帧固定名
-const FRAME_THIS_TURN: &str = "thisTurn.json";
-/// 终局帧后缀：`game{id}_finalScore.json`
-const FINAL_SCORE_SUFFIX: &str = "_finalScore.json";
-/// 通道「近期活跃」的判定窗口（秒）
-const FRESH_SECS: u64 = 120;
-
-/// 本 crate 的错误类型（不引第三方 error 库）
-pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-/// 以文本构造启动器错误（用于无底层 IO 错误的语义失败）
-pub(crate) fn fail(message: impl Into<String>) -> Box<dyn std::error::Error> {
-    io::Error::other(message.into()).into()
-}
-
-/// 启动器解析出的全部路径（固定结构，避免裸元组）
-pub(crate) struct Paths {
-    /// 安装根：exe 所在目录，也是子进程 cwd（`data/` 在此）
-    pub(crate) install_dir: PathBuf,
-    /// 核心 CLI 可执行文件
-    pub(crate) core_exe: PathBuf,
-    /// 小黑板可执行文件（同目录，缺失时启动项报错）
-    pub(crate) ura_exe: PathBuf,
-    /// `--root` 指向的游戏根，找不到为 `None`
-    pub(crate) game_root: Option<PathBuf>,
-}
-
-/// Windows 控制台 UTF-8 代码页 / 窗口标题 / VT 转义 / 清屏（非 Windows 走空实现，保 Linux CI 四门）
-#[cfg(windows)]
-mod console {
-    /// 控制台字符坐标
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Coord {
-        x: i16,
-        y: i16,
-    }
-
-    /// 控制台矩形（仅用于取缓冲区信息）
-    #[repr(C)]
-    struct SmallRect {
-        left: i16,
-        top: i16,
-        right: i16,
-        bottom: i16,
-    }
-
-    /// `CONSOLE_SCREEN_BUFFER_INFO`
-    #[repr(C)]
-    struct ScreenBufferInfo {
-        size: Coord,
-        cursor: Coord,
-        attributes: u16,
-        window: SmallRect,
-        max_window: Coord,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetConsoleCP(code: u32) -> i32;
-        fn SetConsoleOutputCP(code: u32) -> i32;
-        fn SetConsoleTitleW(title: *const u16) -> i32;
-        fn GetStdHandle(std: u32) -> isize;
-        fn GetConsoleMode(handle: isize, mode: *mut u32) -> i32;
-        fn SetConsoleMode(handle: isize, mode: u32) -> i32;
-        fn GetConsoleScreenBufferInfo(handle: isize, info: *mut ScreenBufferInfo) -> i32;
-        fn FillConsoleOutputCharacterW(handle: isize, ch: u16, len: u32, at: Coord, written: *mut u32) -> i32;
-        fn SetConsoleCursorPosition(handle: isize, at: Coord) -> i32;
-    }
-
-    /// 标准输出句柄编号（`(DWORD)-11`）
-    const STD_OUTPUT_HANDLE: u32 = 0u32.wrapping_sub(11);
-    /// 启用 VT 转义序列（Windows 10 起支持）
-    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
-
-    /// 切 UTF-8 代码页并尝试开启 VT 上色；返回 VT 是否可用
-    pub fn setup() -> bool {
-        const CP_UTF8: u32 = 65001;
-        // SAFETY: 三个调用只改控制台自身状态，无指针与生命周期约束。
-        unsafe {
-            let _ = SetConsoleCP(CP_UTF8);
-            let _ = SetConsoleOutputCP(CP_UTF8);
-            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
-            let mut mode = 0u32;
-            GetConsoleMode(handle, &mut mode) != 0
-                && SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
-        }
-    }
-
-    /// 设置控制台窗口标题，避免标题栏显示成 exe 路径
-    pub fn set_title(title: &str) {
-        let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: `wide` 以 0 结尾且在本调用期间有效。
-        unsafe {
-            let _ = SetConsoleTitleW(wide.as_ptr());
-        }
-    }
-
-    /// 用空格填满整个缓冲区并把光标归位（VT 不可用时的清屏兜底）
-    pub fn clear() {
-        // SAFETY: 缓冲区信息来自系统调用；填充长度取自该信息，坐标为原点。
-        unsafe {
-            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
-            let mut info: ScreenBufferInfo = std::mem::zeroed();
-            if GetConsoleScreenBufferInfo(handle, &mut info) == 0 {
-                return;
-            }
-            let cells = u32::from(info.size.x.max(0) as u16) * u32::from(info.size.y.max(0) as u16);
-            let origin = Coord { x: 0, y: 0 };
-            let mut written = 0u32;
-            let _ = FillConsoleOutputCharacterW(handle, u16::from(b' '), cells, origin, &mut written);
-            let _ = SetConsoleCursorPosition(handle, origin);
-        }
-    }
-}
-
-/// 非 Windows：标题为空实现，上色只在真终端里开（避免重定向输出混入转义）
-#[cfg(not(windows))]
-mod console {
-    use std::io::IsTerminal;
-
-    /// 空实现；VT 能力按「是否真终端」判定
-    pub fn setup() -> bool {
-        std::io::stdout().is_terminal()
-    }
-
-    /// 空实现
-    pub fn set_title(_title: &str) {}
-
-    /// 真终端里用 VT 清屏；重定向输出时不动，避免脚本日志混入转义
-    pub fn clear() {
-        if std::io::stdout().is_terminal() {
-            print!("\u{1b}[2J\u{1b}[H");
-        }
-    }
-}
-
-/// 终端上色：VT 不可用时全部退化为原文，老 conhost 不出转义残留
-pub(crate) struct Paint {
-    /// 是否允许写 SGR 序列
-    vt: bool,
-}
-
-impl Paint {
-    /// 按控制台能力构造
-    pub(crate) fn new(vt: bool) -> Self {
-        Self { vt }
-    }
-
-    /// 用 SGR 代码包裹文本；不可用时原样返回
-    pub(crate) fn with(&self, sgr: &str, text: &str) -> String {
-        if self.vt {
-            format!("\u{1b}[{sgr}m{text}\u{1b}[0m")
-        } else {
-            text.to_string()
-        }
-    }
-
-    /// 标题粗体
-    pub(crate) fn bold(&self, text: &str) -> String {
-        self.with("1", text)
-    }
-
-    /// 分隔线等弱化元素
-    pub(crate) fn dim(&self, text: &str) -> String {
-        self.with("2", text)
-    }
-
-    /// 就绪状态点
-    pub(crate) fn green(&self, text: &str) -> String {
-        self.with("32", text)
-    }
-
-    /// 缺失 / 失败状态点
-    pub(crate) fn red(&self, text: &str) -> String {
-        self.with("31", text)
-    }
-
-    /// 半就绪状态点（程序在位但插件目录缺失等）
-    pub(crate) fn yellow(&self, text: &str) -> String {
-        self.with("33", text)
-    }
-
-    /// 清屏：VT 可用走转义序列，否则交给控制台兜底
-    pub(crate) fn clear(&self) {
-        if self.vt {
-            print!("\u{1b}[2J\u{1b}[H");
-            let _ = io::stdout().flush();
-        } else {
-            console::clear();
-        }
-    }
-}
 
 /// 启动器入口：控制台能力准备 → 路径解析 → 菜单循环
 pub(crate) fn run(config: &LauncherConfig) -> ExitCode {
@@ -399,7 +145,7 @@ fn resolve_paths(config: &LauncherConfig) -> Result<Paths> {
         .join(config.app.core_dir)
         .join(platform_exe(config.app.core_exe_stem));
     let ura_exe = install_dir.join(platform_exe(config.app.companion_exe_stem));
-    let game_root = find_game_root(&launch_cwd, &install_dir);
+    let game_root = find_game_root(&launch_cwd, &install_dir, config);
     Ok(Paths {
         install_dir,
         core_exe,
@@ -408,25 +154,18 @@ fn resolve_paths(config: &LauncherConfig) -> Result<Paths> {
     })
 }
 
-/// 可执行文件文件名（Windows 带 `.exe`）
-pub(crate) fn platform_exe(stem: &str) -> String {
-    if cfg!(windows) {
-        format!("{stem}.exe")
-    } else {
-        stem.to_string()
-    }
-}
-
-/// 小黑板插件目录：`<root>/.portable/PluginData/SendGameStatusPlugin`
-fn plugin_dir(root: &Path) -> PathBuf {
-    root.join(PORTABLE_DIR).join(PLUGIN_PARENT).join(PLUGIN_NAME)
+/// 同伴程序插件目录：`<root>/<便携目录>/<插件父层>/<插件名>`
+fn plugin_dir(root: &Path, config: &LauncherConfig) -> PathBuf {
+    root.join(config.layout.portable_dir)
+        .join(config.layout.plugin_parent)
+        .join(config.layout.plugin_name)
 }
 
 /// 游戏根解析：启动时 cwd 优先，其次安装根；两处都没有返回 `None`
-fn find_game_root(launch_cwd: &Path, install_dir: &Path) -> Option<PathBuf> {
+fn find_game_root(launch_cwd: &Path, install_dir: &Path, config: &LauncherConfig) -> Option<PathBuf> {
     [launch_cwd, install_dir]
         .into_iter()
-        .find(|root| plugin_dir(root).is_dir())
+        .find(|root| plugin_dir(root, config).is_dir())
         .map(Path::to_path_buf)
 }
 
@@ -455,25 +194,26 @@ fn menu_loop(config: &LauncherConfig, paths: &Paths, paint: &Paint, up: &mut sta
             paint.clear();
         }
         first = false;
-        print_header(paths, paint, &core_ver, up);
-        let Some(item) = choose("请选择", &ITEMS, up) else {
+        print_header(config, paths, paint, &core_ver, up);
+        let choices = main_menu(up);
+        let Some(item) = choose("请选择", &choices) else {
             return ExitCode::SUCCESS;
         };
         match item {
             Item::Online => {
-                if let Err(err) = run_online(paths) {
+                if let Err(err) = run_online(config, paths) {
                     eprintln!("在线模式：{err}");
                 }
                 pause("按回车返回菜单…");
             }
             Item::Blackboard => {
-                if let Err(err) = run_blackboard(paths) {
+                if let Err(err) = run_blackboard(config, paths) {
                     eprintln!("小黑板：{err}");
                     pause("按回车返回菜单…");
                 }
             }
             Item::Check => {
-                if let Err(err) = check_channel(paths) {
+                if let Err(err) = check_channel(config, paths) {
                     eprintln!("体检：{err}");
                 }
                 pause("按回车返回菜单…");
@@ -492,8 +232,9 @@ fn update_menu(config: &LauncherConfig, paths: &Paths, paint: &Paint, up: &mut s
             paint.clear();
         }
         first = false;
-        print_update_header(paint, up);
-        let Some(item) = choose("更新", &UPDATE_ITEMS, up) else {
+        print_update_header(config, paint, up);
+        let choices = update_entries(config, up);
+        let Some(item) = choose("更新", &choices) else {
             return;
         };
         match item {
@@ -508,12 +249,12 @@ fn update_menu(config: &LauncherConfig, paths: &Paths, paint: &Paint, up: &mut s
                     eprintln!("更新程序：{err}");
                 }
             }
-            _ => {
-                let Some(channel) = item.channel() else {
+            UpdateItem::Data(index) => {
+                let Some(spec) = config.channels.get(index) else {
                     continue;
                 };
-                if let Err(err) = update::run(paths, paint, channel, config) {
-                    eprintln!("更新{}：{err}", channel.name());
+                if let Err(err) = update::run(paths, paint, spec, config) {
+                    eprintln!("更新 {}：{err}", spec.label);
                 }
             }
         }
@@ -524,28 +265,33 @@ fn update_menu(config: &LauncherConfig, paths: &Paths, paint: &Paint, up: &mut s
 }
 
 /// 更新子菜单头：标题 + 分隔线 + 当前自检结论
-fn print_update_header(paint: &Paint, up: &startup::Status) {
+fn print_update_header(config: &LauncherConfig, paint: &Paint, up: &startup::Status) {
     println!();
     println!("{}", paint.bold("更新与插件"));
     println!("{}", paint.dim(&"─".repeat(SEPARATOR_COLS)));
-    info_row("状态", &up.summary(paint));
+    info_row("状态", &up.summary(paint, config));
     println!();
 }
 
 /// 头部信息：标题 + 分隔线 + 五行只读状态（标签列按显示宽度对齐）
-fn print_header(paths: &Paths, paint: &Paint, core_ver: &str, up: &startup::Status) {
-    let launcher_ver = option_env!("CARGO_PKG_VERSION").unwrap_or("0.1.0");
+fn print_header(config: &LauncherConfig, paths: &Paths, paint: &Paint, core_ver: &str, up: &startup::Status) {
     let ura_ok = paths.ura_exe.is_file();
-    let plugin_ok = paths.game_root.as_deref().is_some_and(|root| plugin_dir(root).is_dir());
+    let plugin_ok = paths
+        .game_root
+        .as_deref()
+        .is_some_and(|root| plugin_dir(root, config).is_dir());
     println!();
-    println!("{}", paint.bold(&format!("骏大祭 AI · 駿大祭編 · v{launcher_ver}")));
+    println!(
+        "{}",
+        paint.bold(&format!("{} · v{}", config.brand.header_title, config.brand.version))
+    );
     println!("{}", paint.dim(&"─".repeat(SEPARATOR_COLS)));
     info_row("安装目录", &paths.install_dir.display().to_string());
     info_row(
         "游戏根",
         &match &paths.game_root {
             Some(root) => root.display().to_string(),
-            None => paint.red("未找到（需要含 .portable 的游戏根）"),
+            None => paint.red(&format!("未找到（需要含 {} 的游戏根）", config.layout.portable_dir)),
         },
     );
     let (dot, text) = match (ura_ok, plugin_ok) {
@@ -560,15 +306,20 @@ fn print_header(paths: &Paths, paint: &Paint, core_ver: &str, up: &startup::Stat
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let core_rel = if config.app.core_dir.is_empty() {
+        core_exe_name
+    } else {
+        format!("{}/{core_exe_name}", config.app.core_dir)
+    };
     info_row(
         "核心程序",
         &if paths.core_exe.is_file() {
-            format!("{} bin/{core_exe_name} · {core_ver}", paint.green("●"))
+            format!("{} {core_rel} · {core_ver}", paint.green("●"))
         } else {
-            format!("{} bin/{core_exe_name} 缺失", paint.red("○"))
+            format!("{} {core_rel} 缺失", paint.red("○"))
         },
     );
-    info_row("更新", &up.summary(paint));
+    info_row("更新", &up.summary(paint, config));
     println!();
 }
 
@@ -605,23 +356,23 @@ fn is_wide(ch: char) -> bool {
 }
 
 /// 读取一次菜单选择；`None` 表示结束程序 / 返回上级
-fn choose<T: MenuEntry>(title: &str, items: &[T], up: &startup::Status) -> Option<T> {
+fn choose<T: Copy>(title: &str, choices: &[Choice<T>]) -> Option<T> {
     if !io::stdin().is_terminal() {
-        return choose_plain(items, up);
+        return choose_plain(choices);
     }
-    let labels: Vec<String> = items.iter().map(|item| item.label(up)).collect();
+    let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
     match Select::new(title, labels).prompt() {
-        Ok(choice) => items.iter().copied().find(|item| item.label(up) == choice),
+        Ok(choice) => choices.iter().find(|item| item.label == choice).map(|item| item.value),
         // 取消（ESC / Ctrl+C）、非 TTY 或其它 inquire 错误一律退出，不空转。
         Err(_) => None,
     }
 }
 
 /// 非 TTY（管道 / 重定向）兜底：编号输入，供脚本调用与自动化验证
-fn choose_plain<T: MenuEntry>(items: &[T], up: &startup::Status) -> Option<T> {
+fn choose_plain<T: Copy>(choices: &[Choice<T>]) -> Option<T> {
     loop {
-        for item in items {
-            println!("  {}. {}", item.key(), item.label(up));
+        for choice in choices {
+            println!("  {}. {}", choice.key, choice.label);
         }
         print!("请选择：");
         let _ = io::stdout().flush();
@@ -633,25 +384,28 @@ fn choose_plain<T: MenuEntry>(items: &[T], up: &startup::Status) -> Option<T> {
         }
         let answer = line.trim().to_ascii_lowercase();
         if answer.is_empty() {
-            return items.first().copied();
+            return choices.first().map(|choice| choice.value);
         }
         if answer == "q" {
             return None;
         }
-        if let Some(item) = items.iter().copied().find(|item| item.key() == answer) {
-            return Some(item);
+        if let Some(choice) = choices.iter().find(|choice| choice.key == answer) {
+            return Some(choice.value);
         }
-        let keys: Vec<&str> = items.iter().map(|item| item.key()).collect();
+        let keys: Vec<&str> = choices.iter().map(|choice| choice.key.as_str()).collect();
         println!("无此选项，请输入 {}。", keys.join(" / "));
     }
 }
 
-/// 在线模式：装配 `bin\matsuri.exe online --root <game_root>`，cwd 必须是安装根
-fn run_online(paths: &Paths) -> Result<()> {
+/// 在线模式：装配 `<核心程序> <在线子命令> --root <game_root>`，cwd 必须是安装根
+fn run_online(config: &LauncherConfig, paths: &Paths) -> Result<()> {
     let root = paths.game_root.as_deref().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "未找到小黑板目录：请在含 .portable 的游戏根目录下启动，或检查插件是否安装",
+            format!(
+                "未找到同伴程序目录：请在含 {} 的游戏根目录下启动，或检查插件是否安装",
+                config.layout.portable_dir
+            ),
         )
     })?;
     if !paths.core_exe.is_file() {
@@ -662,11 +416,16 @@ fn run_online(paths: &Paths) -> Result<()> {
         .into());
     }
     println!();
-    println!("启动：{} online --root {}", paths.core_exe.display(), root.display());
+    println!(
+        "启动：{} {} --root {}",
+        paths.core_exe.display(),
+        config.app.online_subcommand,
+        root.display()
+    );
     println!("（长驻监听真机帧；Ctrl+C 结束。搜索预算仍由 [search].search_n 决定）");
     let status = Command::new(&paths.core_exe)
         .current_dir(&paths.install_dir)
-        .arg("online")
+        .arg(config.app.online_subcommand)
         .arg("--root")
         .arg(root)
         .status()?;
@@ -681,14 +440,15 @@ fn run_online(paths: &Paths) -> Result<()> {
 }
 
 /// 小黑板：同目录 URA 另开控制台窗口拉起，不等待（它要与在线模式同时常驻）
-fn run_blackboard(paths: &Paths) -> Result<()> {
+fn run_blackboard(config: &LauncherConfig, paths: &Paths) -> Result<()> {
     let exe = &paths.ura_exe;
     if !exe.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
-                "小黑板程序不存在：{}（发布包应与 matsuri-ai.exe 放在同一目录）",
-                exe.display()
+                "同伴程序不存在：{}（发布包应与 {} 放在同一目录）",
+                exe.display(),
+                platform_exe(config.app.launcher_exe_stem)
             ),
         )
         .into());
@@ -723,12 +483,12 @@ fn spawn_detached(exe: &Path, dir: &Path) -> io::Result<()> {
 }
 
 /// 通道体检：只读检查插件目录与白名单帧新鲜度，不启动子进程、不写文件
-fn check_channel(paths: &Paths) -> Result<()> {
+fn check_channel(config: &LauncherConfig, paths: &Paths) -> Result<()> {
     let root = paths
         .game_root
         .as_deref()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "未找到游戏根目录，无法体检"))?;
-    let dir = plugin_dir(root);
+    let dir = plugin_dir(root, config);
     println!();
     println!("插件目录：{}", dir.display());
     if !dir.is_dir() {
@@ -739,13 +499,16 @@ fn check_channel(paths: &Paths) -> Result<()> {
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_frame_name(&name) {
+        if is_frame_name(&name, config) {
             frames.push((name, entry.metadata()?.modified()?));
         }
     }
     if frames.is_empty() {
         println!("结论：目录存在但没有白名单帧 —— 可能还没开始育成，或插件尚未写出。");
-        println!("（白名单：thisTurn.json 与 game{{id}}_finalScore.json）");
+        println!(
+            "（白名单：{} 与 {}<id>{}）",
+            config.frames.this_turn, config.frames.game_prefix, config.frames.final_score_suffix
+        );
         return Ok(());
     }
     frames.sort_by_key(|frame| std::cmp::Reverse(frame.1));
@@ -754,25 +517,26 @@ fn check_channel(paths: &Paths) -> Result<()> {
         Ok(duration) => duration,
         Err(_) => Duration::ZERO,
     };
+    let fresh = config.checks.fresh_secs;
     println!("白名单帧数：{}", frames.len());
     println!("最近一帧：{name}（{} 秒前）", age.as_secs());
-    if age.as_secs() <= FRESH_SECS {
-        println!("结论：最近 {FRESH_SECS} 秒内有写入，通道近期活跃。");
+    if age.as_secs() <= fresh {
+        println!("结论：最近 {fresh} 秒内有写入，通道近期活跃。");
     } else {
-        println!("结论：超过 {FRESH_SECS} 秒没有新帧 —— 可能未在育成中，或插件已停止输出。");
+        println!("结论：超过 {fresh} 秒没有新帧 —— 可能未在育成中，或插件已停止输出。");
     }
     println!("说明：文件时间只证明「曾被写过」，不代表插件此刻在线；停在育成界面时可能误报。");
     Ok(())
 }
 
 /// 是否属于引擎实时通道白名单（口径见引擎 `channel.rs:98-114`）
-fn is_frame_name(name: &str) -> bool {
-    if name == FRAME_THIS_TURN {
+fn is_frame_name(name: &str, config: &LauncherConfig) -> bool {
+    if name == config.frames.this_turn {
         return true;
     }
     let Some(id) = name
-        .strip_prefix("game")
-        .and_then(|rest| rest.strip_suffix(FINAL_SCORE_SUFFIX))
+        .strip_prefix(config.frames.game_prefix)
+        .and_then(|rest| rest.strip_suffix(config.frames.final_score_suffix))
     else {
         return false;
     };
@@ -790,36 +554,68 @@ fn pause(prompt: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testconfig::{MATSURI, ONSEN};
 
     /// 主菜单第 4 项按待更新数追加后缀，其余项不受影响
     #[test]
     fn main_menu_labels() {
-        let none = startup::Status::for_test([false; 4]);
-        assert_eq!(Item::Updates.label(&none), "更新与插件（联网）");
-        let some = startup::Status::for_test([true, false, false, true]);
-        assert_eq!(Item::Updates.label(&some), "更新与插件（联网） · 2 项可更新");
-        assert_eq!(Item::Online.label(&some), "在线模式（默认，回车）");
-        assert_eq!(Item::Quit.label(&some), "退出");
+        let none = startup::Status::for_test(false, &[false; 3]);
+        let labels: Vec<String> = main_menu(&none).into_iter().map(|choice| choice.label).collect();
+        assert_eq!(labels[3], "更新与插件（联网）");
+        assert_eq!(labels[0], "在线模式（默认，回车）");
+        assert_eq!(labels[4], "退出");
+
+        let some = startup::Status::for_test(true, &[false, false, true]);
+        let labels: Vec<String> = main_menu(&some).into_iter().map(|choice| choice.label).collect();
+        assert_eq!(labels[3], "更新与插件（联网） · 2 项可更新");
     }
 
-    /// 更新子菜单只在对应频道待更新时追加后缀
+    /// 更新子菜单只在对应频道待更新时追加后缀，标签来自频道表
     #[test]
     fn update_menu_labels() {
-        let some = startup::Status::for_test([true, false, true, false]);
-        assert_eq!(UpdateItem::Program.label(&some), "更新程序本体 · 有更新");
-        assert_eq!(UpdateItem::UraData.label(&some), "更新小黑板数据 · 有更新");
-        assert_eq!(UpdateItem::AiData.label(&some), "更新 AI 数据");
-        assert_eq!(UpdateItem::Plugins.label(&some), "更新小黑板插件");
-        assert_eq!(UpdateItem::Check.label(&some), "检查更新（只读，刷新状态）");
-        assert_eq!(UpdateItem::Back.label(&some), "返回主菜单");
+        let some = startup::Status::for_test(true, &[false, true, false]);
+        let choices = update_entries(&MATSURI, &some);
+        assert_eq!(choices[0].label, "检查更新（只读，刷新状态）");
+        assert_eq!(choices[1].label, "更新 AI 数据");
+        assert_eq!(choices[2].label, "更新 小黑板数据 · 有更新");
+        assert_eq!(choices[3].label, "更新 小黑板插件");
+        assert_eq!(choices[4].label, "更新程序本体 · 有更新");
+        assert_eq!(choices[5].label, "返回主菜单");
     }
 
     /// 编号：主菜单 1–4 / 0，更新子菜单 1–5 / 0（非 TTY 脚本依赖它）
     #[test]
     fn menu_keys() {
-        let keys: Vec<&str> = ITEMS.iter().map(|item| item.key()).collect();
+        let up = startup::Status::for_test(false, &[false; 3]);
+        let main = main_menu(&up);
+        let keys: Vec<&str> = main.iter().map(|choice| choice.key.as_str()).collect();
         assert_eq!(keys, ["1", "2", "3", "4", "0"]);
-        let keys: Vec<&str> = UPDATE_ITEMS.iter().map(|item| item.key()).collect();
+        let update = update_entries(&MATSURI, &up);
+        let keys: Vec<&str> = update.iter().map(|choice| choice.key.as_str()).collect();
         assert_eq!(keys, ["1", "2", "3", "4", "5", "0"]);
+    }
+
+    /// 第二套虚构配置（onsen）：菜单项与编号随频道表变化，不依赖骏大祭常量
+    #[test]
+    fn second_config_drives_menu() {
+        let up = startup::Status::for_test(false, &[true, false]);
+        let choices = update_entries(&ONSEN, &up);
+        assert_eq!(choices.len(), 5);
+        assert_eq!(choices[1].label, "更新 温泉数据 · 有更新");
+        assert_eq!(choices[2].label, "更新 温泉资源");
+        assert_eq!(choices[3].label, "更新程序本体");
+        assert_eq!(choices[4].label, "返回主菜单");
+        let keys: Vec<&str> = choices.iter().map(|choice| choice.key.as_str()).collect();
+        assert_eq!(keys, ["1", "2", "3", "4", "0"]);
+    }
+
+    /// 帧白名单跟随配置：换剧本改帧名，判定同源
+    #[test]
+    fn frame_whitelist_follows_config() {
+        assert!(is_frame_name("thisTurn.json", &MATSURI));
+        assert!(is_frame_name("game12_finalScore.json", &MATSURI));
+        assert!(!is_frame_name("game12.json", &MATSURI));
+        assert!(is_frame_name("turn.json", &ONSEN));
+        assert!(!is_frame_name("thisTurn.json", &ONSEN));
     }
 }

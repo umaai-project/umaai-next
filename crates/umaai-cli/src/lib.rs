@@ -19,7 +19,6 @@
 pub mod frontend;
 pub mod logging;
 pub mod render;
-pub mod setup;
 
 #[cfg(test)]
 mod testdata;

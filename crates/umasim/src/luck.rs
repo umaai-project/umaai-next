@@ -1,35 +1,30 @@
-//! 零漂移运气追踪与 P90 早期重开决策模块（纯计算、零 I/O）
+//! 零漂移运气追踪与 P90 早期重开决策（纯计算、零 I/O）。
 //!
-//! 从剧本仓 `matsuri-core/src/luck.rs` 平移：总回合数改为构造参数，
-//! 正态尾概率复用 [`stats::normal_cdf`]。
+//! 提供三块能力，供在线决策与离线自博弈共用：
+//! 1. 逐决策点的运气增量分解（`observe_decision` / `record_actual`）与三档重开状态；
+//! 2. 动态风险控制所需的实时运气 Z 值与剩余不确定度（`z_luck` / `sigma_rem`）；
+//! 3. 离线单步接口（`step_selfplay`）：一步完成 TD 残差分解与 P90 可达性评估。
 //!
-//! 面向三类消费者提供统一、无环依赖的数学核心：
-//! 1. 在线决策（`matsuri-ai`）：通过 [`LuckTracker::observe_decision`] 与
-//!    [`LuckTracker::record_actual`] 追踪零漂移运气与三档重开状态；
-//! 2. 动态风险控制（D-ARC）：通过 [`LuckTracker::z_luck`] 与 [`LuckTracker::sigma_rem`]
-//!    提供标准化运气 Z 值与剩余不确定度护栏；
-//! 3. 离线自博弈分析（`matsuri-tools`）：通过 [`LuckTracker::step_selfplay`] 一步完成
-//!    TD 残差分解与 P90 可达性评估。
-
+//! 剧本语义不进本模块：什么算关键节点、什么算育成失败由调用方判定，
+//! 经 `DecisionInput.hard_quit_triggered` 与 `career_failed_rate` 传入，阈值在 `P90Config`。
+use anyhow::{Result, bail};
 use serde::Deserialize;
 
-use crate::stats;
+use umaai_core::stats;
 /// 标准正态分布 90 分位点 $\Phi^{-1}(0.90)$
 const Z_P90: f64 = 1.2815515655446004;
 /// 经验贝叶斯单回合方差安全下界（防止无先验且零增量时退化为 0）
 const MIN_V_TURN: f64 = 1e-6;
 /// `TimeOptimal` 模式概率阈值上限
 const TIME_OPTIMAL_MAX_THRESH: f64 = 0.08;
-/// 自由赛育成失败硬阈值
-const HARD_CAREER_FAILED_RATE: f64 = 0.99;
 
 /// 当前决策所属的界面类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionSurface {
     /// 主训练回合决策（推进 P90 滞回计数与重开状态）
     Train,
-    /// 教诲等辅助决策（更新运气/技术/方差，但不推进重开计数）
-    Advice,
+    /// 辅助决策（教诲、提示等子界面；更新运气/技术/方差，但不推进重开计数）
+    Auxiliary,
     /// 事件选项决策（更新运气/技术/方差，但不推进重开计数）
     Event,
 }
@@ -63,8 +58,10 @@ pub struct P90Config {
     pub confirm_turns: u8,
     /// 先验标准差收缩系数（用于首回合由 `rollout_stdev` 构造单回合先验方差）
     pub prior_variance_shrink: f64,
-    /// 错失关键大成功节点时是否触发硬重开
-    pub quit_on_missed_great_success: bool,
+    /// 硬重开事件触发时是否直接重开（事件语义由调用方判定）
+    pub quit_on_hard_event: bool,
+    /// 育成失败率硬阈值（达到即直接重开）
+    pub hard_quit_career_failed_rate: f64,
     /// 重开额外耗时折算回合数（用于 `TimeOptimal` 动态阈值）
     pub restart_overhead_turns: f64,
     /// `TimeOptimal` 收益权重系数 $\lambda$
@@ -80,7 +77,8 @@ impl Default for P90Config {
             guard_turn: 12,
             confirm_turns: 2,
             prior_variance_shrink: 0.70,
-            quit_on_missed_great_success: true,
+            quit_on_hard_event: true,
+            hard_quit_career_failed_rate: 0.99,
             restart_overhead_turns: 12.0,
             optimal_yield_lambda: 0.12,
         }
@@ -89,40 +87,43 @@ impl Default for P90Config {
 
 impl P90Config {
     /// 校验配置参数是否有限且处于合法范围
-    pub fn validate(&self, total_turns: i32) -> Result<(), String> {
+    pub fn validate(&self, total_turns: i32) -> Result<()> {
         if !self.target_score.is_finite() || self.target_score < 0.0 {
-            return Err(format!("target_score 必须为非负有限数，当前值: {}", self.target_score));
+            bail!("target_score 必须为非负有限数，当前值: {}", self.target_score);
         }
         if !(0..=total_turns).contains(&self.guard_turn) {
-            return Err(format!(
-                "guard_turn 必须位于 0..={total_turns}，当前值: {}",
-                self.guard_turn
-            ));
+            bail!("guard_turn 必须位于 0..={total_turns}，当前值: {}", self.guard_turn);
         }
         if self.confirm_turns == 0 {
-            return Err("confirm_turns 必须 >= 1".to_string());
+            bail!("confirm_turns 必须 >= 1");
         }
         if !self.prior_variance_shrink.is_finite()
             || self.prior_variance_shrink <= 0.1
             || self.prior_variance_shrink > 1.0
         {
-            return Err(format!(
+            bail!(
                 "prior_variance_shrink 必须位于 (0.1, 1]，当前值: {}",
                 self.prior_variance_shrink
-            ));
+            );
         }
         if !self.restart_overhead_turns.is_finite() || self.restart_overhead_turns < 0.0 {
-            return Err(format!(
+            bail!(
                 "restart_overhead_turns 必须为非负有限数，当前值: {}",
                 self.restart_overhead_turns
-            ));
+            );
         }
         if !self.optimal_yield_lambda.is_finite() || self.optimal_yield_lambda <= 0.0 || self.optimal_yield_lambda > 1.0
         {
-            return Err(format!(
+            bail!(
                 "optimal_yield_lambda 必须位于 (0, 1]，当前值: {}",
                 self.optimal_yield_lambda
-            ));
+            );
+        }
+        if !self.hard_quit_career_failed_rate.is_finite() || !(0.0..=1.0).contains(&self.hard_quit_career_failed_rate) {
+            bail!(
+                "hard_quit_career_failed_rate 必须位于 [0, 1]，当前值: {}",
+                self.hard_quit_career_failed_rate
+            );
         }
         Ok(())
     }
@@ -131,13 +132,13 @@ impl P90Config {
 /// 触发重开的具体原因
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuitReason {
-    /// 错失关键大成功检查点
-    HardCheckPointMissed {
+    /// 错失关键硬事件节点（事件语义由调用方判定）
+    HardEventMissed {
         /// 发生错失的回合编号
         turn: i32,
     },
-    /// 自由赛育成失败率达到硬阈值
-    HardFreeRaceFailed,
+    /// 育成失败率达到硬阈值
+    HardCareerFailed,
     /// P90 可达概率连续低于阈值达到确认回合数
     LowP90Probability {
         /// 当前连续低概率回合数
@@ -203,10 +204,10 @@ pub struct DecisionInput {
     pub best_official_score: f64,
     /// 当前局面 rollout 终局分标准差（`0.0` 表示不可用）
     pub rollout_stdev: f64,
-    /// 育成失败率（`>= 0.99` 触发自由赛硬重开）
+    /// 育成失败率（达到 `P90Config::hard_quit_career_failed_rate` 触发硬重开）
     pub career_failed_rate: f64,
-    /// 是否错失关键大成功节点
-    pub missed_great_success: bool,
+    /// 是否触发硬重开事件（事件语义由调用方判定）
+    pub hard_quit_triggered: bool,
 }
 
 /// 玩家或策略实际选择动作后的结算输入
@@ -255,9 +256,9 @@ pub struct LuckTracker {
 
 impl LuckTracker {
     /// 以校验后的 [`P90Config`] 创建新的追踪器
-    pub fn new(config: P90Config, total_turns: i32) -> Result<Self, String> {
+    pub fn new(config: P90Config, total_turns: i32) -> Result<Self> {
         if total_turns <= 0 {
-            return Err(format!("total_turns 必须为正数，当前值: {total_turns}"));
+            bail!("total_turns 必须为正数，当前值: {total_turns}");
         }
         config.validate(total_turns)?;
         Ok(Self {
@@ -319,7 +320,7 @@ impl LuckTracker {
     }
 
     /// 结算上一次决策点的实际动作，累加技术增益与遗憾值并暂存 `actual_official_score`
-    pub fn record_actual(&mut self, input: ActualChoiceInput) -> Result<(), String> {
+    pub fn record_actual(&mut self, input: ActualChoiceInput) -> Result<()> {
         validate_actual_input(input)?;
         self.apply_actual(input);
         if let Some(snap) = &mut self.last_snapshot {
@@ -331,7 +332,7 @@ impl LuckTracker {
     }
 
     /// 观测新的决策点：结算来自前序动作的运气增量，更新经验贝叶斯方差、P90 概率与重开状态
-    pub fn observe_decision(&mut self, input: DecisionInput) -> Result<LuckP90Snapshot, String> {
+    pub fn observe_decision(&mut self, input: DecisionInput) -> Result<LuckP90Snapshot> {
         validate_decision_input(input, self.total_turns)?;
         let delta_luck = self.consume_pending_luck(input.hand_official_score);
         Ok(self.finalize_observation(input, delta_luck))
@@ -340,11 +341,7 @@ impl LuckTracker {
     /// 离线自博弈单步接口：先结算前序运气增量，再记录本步实际动作的技术增益，最后评估 P90 快照
     ///
     /// 自博弈始终执行 AI 选中的最优动作，因此本步遗憾恒为 `0.0`（避免用有偏 `best` 减无偏 `actual` 产生幽灵遗憾）。
-    pub fn step_selfplay(
-        &mut self,
-        input: DecisionInput,
-        actual_official_score: f64,
-    ) -> Result<LuckP90Snapshot, String> {
+    pub fn step_selfplay(&mut self, input: DecisionInput, actual_official_score: f64) -> Result<LuckP90Snapshot> {
         validate_decision_input(input, self.total_turns)?;
         let actual = ActualChoiceInput {
             hand_official_score: input.hand_official_score,
@@ -473,14 +470,14 @@ impl LuckTracker {
     }
 
     fn evaluate_train_quit(&mut self, input: DecisionInput, p90_prob: f64, is_relative_mode: bool) -> QuitStatus {
-        if input.career_failed_rate >= HARD_CAREER_FAILED_RATE {
+        if input.career_failed_rate >= self.config.hard_quit_career_failed_rate {
             return QuitStatus::Quit {
-                reason: QuitReason::HardFreeRaceFailed,
+                reason: QuitReason::HardCareerFailed,
             };
         }
-        if input.missed_great_success && self.config.quit_on_missed_great_success {
+        if input.hard_quit_triggered && self.config.quit_on_hard_event {
             return QuitStatus::Quit {
-                reason: QuitReason::HardCheckPointMissed { turn: input.turn },
+                reason: QuitReason::HardEventMissed { turn: input.turn },
             };
         }
 
@@ -517,36 +514,33 @@ impl LuckTracker {
     }
 }
 
-fn validate_decision_input(input: DecisionInput, total_turns: i32) -> Result<(), String> {
+fn validate_decision_input(input: DecisionInput, total_turns: i32) -> Result<()> {
     if !(0..=total_turns).contains(&input.turn) {
-        return Err(format!("turn 必须位于 0..={total_turns}，当前值: {}", input.turn));
+        bail!("turn 必须位于 0..={total_turns}，当前值: {}", input.turn);
     }
     if !input.hand_official_score.is_finite()
         || !input.best_official_score.is_finite()
         || !input.rollout_stdev.is_finite()
         || !input.career_failed_rate.is_finite()
     {
-        return Err("DecisionInput 中的浮点字段必须全部为有限数".to_string());
+        bail!("DecisionInput 中的浮点字段必须全部为有限数");
     }
     if input.rollout_stdev < 0.0 {
-        return Err(format!("rollout_stdev 必须 >= 0.0，当前值: {}", input.rollout_stdev));
+        bail!("rollout_stdev 必须 >= 0.0，当前值: {}", input.rollout_stdev);
     }
     if input.career_failed_rate < 0.0 {
-        return Err(format!(
-            "career_failed_rate 必须 >= 0.0，当前值: {}",
-            input.career_failed_rate
-        ));
+        bail!("career_failed_rate 必须 >= 0.0，当前值: {}", input.career_failed_rate);
     }
     Ok(())
 }
 
-fn validate_actual_input(input: ActualChoiceInput) -> Result<(), String> {
+fn validate_actual_input(input: ActualChoiceInput) -> Result<()> {
     if !input.hand_official_score.is_finite()
         || !input.best_official_score.is_finite()
         || !input.actual_official_score.is_finite()
         || input.unbiased_actual_official_score.is_some_and(|v| !v.is_finite())
     {
-        return Err("ActualChoiceInput 中的浮点字段必须全部为有限数".to_string());
+        bail!("ActualChoiceInput 中的浮点字段必须全部为有限数");
     }
     Ok(())
 }
@@ -660,7 +654,7 @@ mod tests {
                         best_official_score: best,
                         rollout_stdev: stdev,
                         career_failed_rate: 0.0,
-                        missed_great_success: false,
+                        hard_quit_triggered: false,
                     },
                     actual,
                 )
@@ -694,7 +688,7 @@ mod tests {
             best_official_score: best,
             rollout_stdev: stdev,
             career_failed_rate: 0.0,
-            missed_great_success: false,
+            hard_quit_triggered: false,
         }
     }
 
@@ -864,7 +858,7 @@ mod tests {
             best_official_score: 23_850.0,
             rollout_stdev: 800.0,
             career_failed_rate: 0.0,
-            missed_great_success: false,
+            hard_quit_triggered: false,
         };
         let s_ev = tracker.step_selfplay(event_in, 23_850.0).expect("t13 event");
         assert_eq!(s_ev.delta_luck, Some(-300.0));
@@ -916,19 +910,19 @@ mod tests {
         assert_eq!(
             s_fail.quit_status,
             QuitStatus::Quit {
-                reason: QuitReason::HardFreeRaceFailed
+                reason: QuitReason::HardCareerFailed
             }
         );
 
-        // 错失关键大成功节点触发 HardCheckPointMissed
+        // 错失关键大成功节点触发 HardEventMissed
         tracker.reset();
         let mut cp_in = train_input(6, 30_000.0, 30_000.0, 1000.0);
-        cp_in.missed_great_success = true;
+        cp_in.hard_quit_triggered = true;
         let s_cp = tracker.observe_decision(cp_in).expect("checkpoint missed");
         assert_eq!(
             s_cp.quit_status,
             QuitStatus::Quit {
-                reason: QuitReason::HardCheckPointMissed { turn: 6 }
+                reason: QuitReason::HardEventMissed { turn: 6 }
             }
         );
     }
@@ -954,12 +948,12 @@ mod tests {
         // 同回合/次回合 Advice 决策：虽然极低概率，但只更新运气，不推进 streak 也不升级为 Quit
         let advice_in = DecisionInput {
             turn: 13,
-            surface: DecisionSurface::Advice,
+            surface: DecisionSurface::Auxiliary,
             hand_official_score: 23_500.0,
             best_official_score: 23_600.0,
             rollout_stdev: 800.0,
             career_failed_rate: 0.0,
-            missed_great_success: false,
+            hard_quit_triggered: false,
         };
         let s_adv = tracker.step_selfplay(advice_in, 23_600.0).expect("t13 advice");
         assert_eq!(s_adv.delta_luck, Some(-500.0));
@@ -1006,7 +1000,7 @@ mod tests {
         assert_eq!(
             s26.quit_status,
             QuitStatus::Quit {
-                reason: QuitReason::HardFreeRaceFailed
+                reason: QuitReason::HardCareerFailed
             }
         );
     }

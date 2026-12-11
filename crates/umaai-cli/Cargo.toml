@@ -14,10 +14,13 @@ color = ["dep:colored"]
 
 [dependencies]
 umaai-core.workspace = true
-umasim.workspace = true
 umaai.workspace = true
 anyhow.workspace = true
 console.workspace = true
 log.workspace = true
 tabled.workspace = true
 colored = { workspace = true, optional = true }
+
+[dev-dependencies]
+# 仅 frontend 单测构造 StageId 用
+umasim.workspace = true

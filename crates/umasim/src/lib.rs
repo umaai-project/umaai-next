@@ -4,7 +4,7 @@
 //!
 //! 当前内容：规则基座（`game/{uma,support_card,inherit}`、`base/*`、通用枚举）、契约 trait
 //! （`game/traits`：`Person` / `ActionEnum` / `Game` / `Trainer` / [`TrainingValueSource`]）、
-//! 搜索框架（`search/*`：扁平搜索内核 + 剧本适配层 + 终局多维记录）、训练员（`trainer`）。
+//! 搜索框架（`search/*`：扁平搜索内核 + 剧本适配层 + 终局多维记录）、运气追踪（`luck`）、训练员（`trainer`）。
 //!
 //! 后续阶段：策略与评估扩展（更多训练员、`neural/*`）。
 //!
@@ -19,5 +19,6 @@
 pub mod testutil;
 
 pub mod game;
+pub mod luck;
 pub mod search;
 pub mod trainer;
